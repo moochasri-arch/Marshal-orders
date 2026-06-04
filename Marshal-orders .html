@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="Marshal Orders"/>
+<title>Marshal Orders</title>
+<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700;800&display=swap" rel="stylesheet"/>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+body{margin:0;padding:0;font-family:'Sarabun',sans-serif;background:#0a0a1a;color:#e2e8f0;}
+input,button{font-family:'Sarabun',sans-serif;outline:none;}
+input[type=date]::-webkit-calendar-picker-indicator{filter:invert(1);opacity:0.5;}
+::-webkit-scrollbar{display:none;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+
+<script type="text/babel">
+const {useState,useEffect,useRef,useCallback}=React;
+
+// ════════════════════════════════════════════════
+//  JSONBIN CONFIG  ← ใส่ค่าตรงนี้หลังสมัคร JSONBin
+// ════════════════════════════════════════════════
+const JSONBIN_BIN_ID  = "YOUR_BIN_ID";   // เปลี่ยนหลังสร้าง bin
+const JSONBIN_API_KEY = "YOUR_API_KEY";  // เปลี่ยนหลัง copy key
+
+const DEFAULT_PRODUCTS=["ชิ้นส่วน Carbon","SLA Print","แม่พิมพ์","งาน Vacuum Form","งาน Composite"];
+const emptyForm={customerName:"",productName:"",orderQty:"",pricePerUnit:"",vatIncluded:false,
+  depositAmount:"",depositDate:"",scheduledDate:"",deliveries:[],payments:[],notes:""};
+
+// ── helpers ────────────────────────────────────
+function calcVAT(price,inc){const p=parseFloat(price)||0;if(inc){const ex=p/1.07;return{exVat:ex,vat:p-ex,total:p};}const v=p*0.07;return{exVat:p,vat:v,total:p+v};}
+const fmt=n=>(parseFloat(n)||0).toLocaleString("th-TH",{minimumFractionDigits:2,maximumFractionDigits:2});
+function fmtDate(d){if(!d)return"-";const[y,m,day]=d.split("-");return`${day}/${m}/${parseInt(y)}`;}
+function daysFromToday(s){if(!s)return null;const t=new Date();t.setHours(0,0,0,0);const g=new Date(s);g.setHours(0,0,0,0);return Math.round((g-t)/86400000);}
+const totalDelivered=ds=>(ds||[]).reduce((s,d)=>s+(parseInt(d.qty)||0),0);
+const totalPaid=ps=>(ps||[]).reduce((s,p)=>s+(parseFloat(p.amount)||0),0);
+
+// ── JSONBin sync ───────────────────────────────
+async function loadFromCloud(){
+  if(JSONBIN_BIN_ID==="YOUR_BIN_ID")return null;
+  try{
+    const r=await fetch(`https://api.jsonbin.io/v3/b/${JSONBIN_BIN_ID}/latest`,
+      {headers:{"X-Master-Key":JSONBIN_API_KEY}});
+    if(!r.ok)return null;
+    const d=await r.json();
+    return d.record||null;
+  }catch{return null;}
+}
+async function saveToCloud(data){
+  if(JSONBIN_BIN_ID==="YOUR_BIN_ID")return;
+  try{
+    await fetch(`https://api.jsonbin.io/v3/b/${JSONBIN_BIN_ID}`,{
+      method:"PUT",
+      headers:{"Content-Type":"application/json","X-Master-Key":JSONBIN_API_KEY},
+      body:JSON.stringify(data)
+    });
+  }catch{}
+}
+
+// ── UI primitives ──────────────────────────────
+const FL=({label})=><div style={{fontSize:12,color:"#94a3b8",marginBottom:4}}>{label}</div>;
+const IB=({type="text",placeholder="",value,onChange,accent})=>(
+  <input type={type} placeholder={placeholder} value={value} onChange={e=>onChange(e.target.value)}
+    style={{width:"100%",padding:"9px 12px",background:"#0f172a",border:`1px solid ${accent||"#334155"}`,
+      borderRadius:9,color:"#e2e8f0",fontSize:14,boxSizing:"border-box"}}/>
+);
+
+function ScheduleBadge({date}){
+  if(!date)return null;
+  const d=daysFromToday(date);
+  const[bg,col,lbl]=d<0?["#7f1d1d22","#fca5a5",`เลยกำหนด ${Math.abs(d)} วัน`]
+    :d===0?["#78350f33","#fcd34d","นัดรับวันนี้!"]
+    :d<=3?["#78350f22","#fb923c",`อีก ${d} วัน`]
+    :["#1e3a5f22","#60a5fa",`อีก ${d} วัน`];
+  return<span style={{background:bg,color:col,border:`1px solid ${col}44`,borderRadius:6,
+    padding:"1px 7px",fontSize:11,fontWeight:600}}>📅 {fmtDate(date)} · {lbl}</span>;
+}
+const SH=({label})=><div style={{fontSize:11,color:"#64748b",marginBottom:7,letterSpacing:1,textTransform:"uppercase"}}>{label}</div>;
+
+// ── Sync status indicator ──────────────────────
+function SyncBadge({status}){
+  const map={idle:["#1e293b","#64748b","●"],saving:["#1e3a5f","#60a5fa","⟳"],saved:["#14532d22","#22c55e","✓"],error:["#7f1d1d22","#fca5a5","✕"]};
+  const[bg,col,icon]=map[status]||map.idle;
+  const label={idle:"",saving:"กำลังบันทึก...",saved:"บันทึกแล้ว",error:"sync ไม่ได้"}[status]||"";
+  if(status==="idle")return null;
+  return<span style={{background:bg,color:col,border:`1px solid ${col}44`,borderRadius:20,
+    padding:"2px 9px",fontSize:11,fontWeight:600}}>{icon} {label}</span>;
+}
+
+// ── Manage Products ────────────────────────────
+function ManageProductsModal({visible,products,onSave,onClose}){
+  const[list,setList]=useState([]);
+  const[editIdx,setEditIdx]=useState(null);
+  const[editVal,setEditVal]=useState("");
+  const[newName,setNewName]=useState("");
+  useEffect(()=>{setList([...products]);setEditIdx(null);setNewName("");},[visible]);
+  if(!visible)return null;
+  const add=()=>{const t=newName.trim();if(t&&!list.includes(t)){setList([...list,t]);setNewName("");}};
+  const save=()=>{const t=editVal.trim();if(t&&editIdx!==null){setList(list.map((p,i)=>i===editIdx?t:p));setEditIdx(null);}};
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:200,display:"flex",alignItems:"flex-end"}}>
+      <div style={{width:"100%",maxWidth:480,margin:"0 auto",background:"#1a1a2e",borderRadius:"20px 20px 0 0",
+        border:"1px solid #2a2a4a",padding:"20px 16px 40px",maxHeight:"78vh",display:"flex",flexDirection:"column"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
+          <span style={{fontWeight:800,fontSize:17,color:"#e2e8f0"}}>⚙️ จัดการหมวดหมู่สินค้า</span>
+          <button onClick={onClose} style={{background:"none",border:"none",color:"#64748b",fontSize:22,cursor:"pointer"}}>✕</button>
+        </div>
+        <div style={{display:"flex",gap:8,marginBottom:12}}>
+          <input value={newName} onChange={e=>setNewName(e.target.value)} onKeyDown={e=>e.key==="Enter"&&add()}
+            placeholder="ชื่อสินค้าใหม่..."
+            style={{flex:1,padding:"9px 12px",background:"#0f172a",border:"1px solid #334155",borderRadius:10,color:"#e2e8f0",fontSize:14}}/>
+          <button onClick={add} style={{padding:"9px 16px",background:"#7c3aed",color:"#fff",border:"none",borderRadius:10,fontWeight:700,fontSize:14,cursor:"pointer"}}>+ เพิ่ม</button>
+        </div>
+        <div style={{overflowY:"auto",flex:1}}>
+          {list.map((p,i)=>(
+            <div key={i} style={{background:"#0f172a",borderRadius:10,marginBottom:7,overflow:"hidden"}}>
+              {editIdx===i?(
+                <div style={{display:"flex",gap:7,padding:"8px 10px"}}>
+                  <input value={editVal} onChange={e=>setEditVal(e.target.value)} autoFocus
+                    onKeyDown={e=>{if(e.key==="Enter")save();if(e.key==="Escape")setEditIdx(null);}}
+                    style={{flex:1,padding:"8px 11px",background:"#1e293b",border:"1px solid #7c3aed",borderRadius:8,color:"#e2e8f0",fontSize:14}}/>
+                  <button onClick={save} style={{padding:"8px 13px",background:"#059669",color:"#fff",border:"none",borderRadius:8,fontWeight:700,cursor:"pointer"}}>✓</button>
+                  <button onClick={()=>setEditIdx(null)} style={{padding:"8px 10px",background:"#374151",color:"#9ca3af",border:"none",borderRadius:8,cursor:"pointer"}}>✕</button>
+                </div>
+              ):(
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"11px 13px"}}>
+                  <span style={{fontSize:14,color:"#e2e8f0"}}>📦 {p}</span>
+                  <div style={{display:"flex",gap:6}}>
+                    <button onClick={()=>{setEditIdx(i);setEditVal(p);}}
+                      style={{background:"#1e3a5f",border:"1px solid #1d4ed8",color:"#60a5fa",borderRadius:7,padding:"5px 10px",fontSize:12,cursor:"pointer"}}>✏️ แก้ไข</button>
+                    <button onClick={()=>setList(list.filter((_,j)=>j!==i))}
+                      style={{background:"none",border:"none",color:"#ef4444",fontSize:18,cursor:"pointer",padding:"0 4px"}}>✕</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+        <button onClick={()=>{onSave(list);onClose();}} style={{marginTop:14,width:"100%",padding:13,
+          background:"linear-gradient(135deg,#7c3aed,#6d28d9)",color:"#fff",border:"none",borderRadius:12,fontWeight:800,fontSize:15,cursor:"pointer"}}>💾 บันทึก</button>
+      </div>
+    </div>
+  );
+}
+
+// ── Product Pills ──────────────────────────────
+function ProductPills({products,selected,onSelect,onManage}){
+  return(
+    <div style={{display:"flex",overflowX:"auto",gap:7,paddingBottom:4,scrollbarWidth:"none",WebkitOverflowScrolling:"touch"}}>
+      {[{key:"all",label:"ทั้งหมด"},...products.map(p=>({key:p,label:p}))].map(item=>(
+        <button key={item.key} onClick={()=>onSelect(item.key===selected&&item.key!=="all"?"all":item.key)}
+          style={{flexShrink:0,padding:"6px 13px",borderRadius:20,
+            background:selected===item.key?(item.key==="all"?"#2563eb":"#7c3aed"):"#1e293b",
+            color:selected===item.key?"#fff":"#64748b",
+            border:selected===item.key?`1px solid ${item.key==="all"?"#3b82f6":"#8b5cf6"}`:"1px solid #2a2a4a",
+            fontSize:12,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap"}}>
+          {item.label}
+        </button>
+      ))}
+      <button onClick={onManage} style={{flexShrink:0,padding:"6px 11px",borderRadius:20,
+        background:"#0f172a",color:"#475569",border:"1px dashed #334155",fontSize:11,cursor:"pointer",whiteSpace:"nowrap"}}>⚙️ จัดการ</button>
+    </div>
+  );
+}
+
+// ── Panels ─────────────────────────────────────
+function DeliverPanel({order,onDeliver,onClose}){
+  const[qty,setQty]=useState("");
+  const[date,setDate]=useState(new Date().toISOString().slice(0,10));
+  const delivered=totalDelivered(order.deliveries),remaining=order.orderQty-delivered;
+  return(
+    <div style={{background:"#042f2e44",border:"1px solid #059669aa",borderRadius:10,padding:12,marginBottom:8}}>
+      <SH label="📦 บันทึกส่งสินค้า"/>
+      <div style={{fontSize:12,color:"#94a3b8",marginBottom:8}}>ส่งแล้ว {delivered} / {order.orderQty} ชิ้น · ค้าง {remaining} ชิ้น</div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+        <div><FL label="จำนวนที่ส่ง"/><IB type="number" placeholder="0" value={qty} onChange={setQty} accent="#059669"/></div>
+        <div><FL label="วันที่ส่ง"/><IB type="date" value={date} onChange={setDate} accent="#059669"/></div>
+      </div>
+      <div style={{display:"flex",gap:7}}>
+        <button onClick={()=>{const q=parseInt(qty)||0;if(q>0&&date){onDeliver(order.id,Math.min(q,remaining),date);onClose();}}}
+          style={{flex:1,padding:"9px 0",background:"#059669",color:"#fff",border:"none",borderRadius:8,fontWeight:700,fontSize:13,cursor:"pointer"}}>✓ บันทึก</button>
+        <button onClick={onClose} style={{padding:"9px 14px",background:"#374151",color:"#9ca3af",border:"none",borderRadius:8,cursor:"pointer",fontSize:13}}>ยกเลิก</button>
+      </div>
+    </div>
+  );
+}
+
+function PaymentPanel({order,onPayment,onClose}){
+  const[amount,setAmount]=useState("");
+  const[date,setDate]=useState(new Date().toISOString().slice(0,10));
+  const[note,setNote]=useState("");
+  const pc=calcVAT(order.pricePerUnit,order.vatIncluded);
+  const totalValue=pc.total*order.orderQty,deposit=parseFloat(order.depositAmount)||0,paid=totalPaid(order.payments);
+  const outstanding=totalValue-deposit-paid;
+  return(
+    <div style={{background:"#1e1b4b44",border:"1px solid #6366f1aa",borderRadius:10,padding:12,marginBottom:8}}>
+      <SH label="💰 บันทึกรับชำระเงิน"/>
+      <div style={{background:"#0f172a",borderRadius:8,padding:"8px 11px",marginBottom:10}}>
+        {[["ยอดรวมทั้งหมด",`฿${fmt(totalValue)}`,"#e2e8f0"],["หักมัดจำ",`- ฿${fmt(deposit)}`,"#a78bfa"],["ชำระแล้ว",`- ฿${fmt(paid)}`,"#22c55e"]].map(([l,v,c],i)=>(
+          <div key={i} style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
+            <span style={{fontSize:12,color:"#94a3b8"}}>{l}</span><span style={{fontSize:12,color:c}}>{v}</span>
+          </div>
+        ))}
+        <div style={{borderTop:"1px solid #1e293b",marginTop:5,paddingTop:5,display:"flex",justifyContent:"space-between"}}>
+          <span style={{fontSize:13,color:"#94a3b8",fontWeight:700}}>ยังค้างจ่าย</span>
+          <span style={{fontSize:15,color:outstanding>0?"#fca5a5":"#86efac",fontWeight:800}}>฿{fmt(outstanding)}</span>
+        </div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+        <div><FL label="จำนวนเงินที่รับ (฿)"/><IB type="number" placeholder="0.00" value={amount} onChange={setAmount} accent="#6366f1"/></div>
+        <div><FL label="วันที่รับเงิน"/><IB type="date" value={date} onChange={setDate} accent="#6366f1"/></div>
+      </div>
+      <div style={{marginBottom:8}}><FL label="หมายเหตุ"/><IB placeholder="เช่น โอน / เงินสด" value={note} onChange={setNote} accent="#6366f1"/></div>
+      <div style={{display:"flex",gap:7}}>
+        <button onClick={()=>{const a=parseFloat(amount)||0;if(a>0&&date){onPayment(order.id,{amount:a,date,note});onClose();}}}
+          style={{flex:1,padding:"9px 0",background:"linear-gradient(135deg,#4f46e5,#6366f1)",color:"#fff",border:"none",borderRadius:8,fontWeight:700,fontSize:13,cursor:"pointer"}}>💰 บันทึกรับเงิน</button>
+        <button onClick={onClose} style={{padding:"9px 14px",background:"#374151",color:"#9ca3af",border:"none",borderRadius:8,cursor:"pointer",fontSize:13}}>ยกเลิก</button>
+      </div>
+    </div>
+  );
+}
+
+// ── Editable history row ───────────────────────
+function EditableRow({d,idx,onSave,onDelete,accent,fields}){
+  const[editing,setEditing]=useState(false);
+  const[vals,setVals]=useState({});
+  const start=()=>{const v={};fields.forEach(f=>v[f.key]=String(d[f.key]||""));setVals(v);setEditing(true);};
+  const save=()=>{const out={};fields.forEach(f=>out[f.key]=f.type==="number"?parseFloat(vals[f.key])||0:vals[f.key]);if(d.note!==undefined)out.note=d.note||"";onSave(idx,out);setEditing(false);};
+  if(editing)return(
+    <div style={{paddingBottom:8,marginBottom:8,borderBottom:"1px solid #1e293b"}}>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:7,marginBottom:7}}>
+        {fields.map(f=>(
+          <div key={f.key}>
+            <div style={{fontSize:10,color:"#64748b",marginBottom:3}}>{f.label}</div>
+            <input type={f.type||"text"} value={vals[f.key]} onChange={e=>setVals(v=>({...v,[f.key]:e.target.value}))}
+              style={{width:"100%",padding:"7px 10px",background:"#1e293b",border:`1px solid ${accent}`,borderRadius:8,
+                color:"#e2e8f0",fontSize:13,boxSizing:"border-box"}}/>
+          </div>
+        ))}
+      </div>
+      <div style={{display:"flex",gap:6}}>
+        <button onClick={save} style={{flex:1,padding:"7px 0",background:"#059669",color:"#fff",border:"none",borderRadius:7,fontWeight:700,fontSize:12,cursor:"pointer"}}>✓ บันทึก</button>
+        <button onClick={()=>setEditing(false)} style={{padding:"7px 12px",background:"#374151",color:"#9ca3af",border:"none",borderRadius:7,cursor:"pointer",fontSize:12}}>ยกเลิก</button>
+      </div>
+    </div>
+  );
+  return(
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",paddingBottom:7,marginBottom:7,borderBottom:"1px solid #1e293b"}}>
+      <div style={{display:"flex",alignItems:"center",gap:8}}>
+        <span style={{background:accent+"22",color:accent,border:`1px solid ${accent}44`,borderRadius:20,padding:"2px 9px",fontSize:12,fontWeight:700}}>
+          {fields[0].format?fields[0].format(d[fields[0].key]):d[fields[0].key]}
+        </span>
+        <div>
+          <div style={{fontSize:10,color:"#64748b"}}>ครั้งที่ {idx+1}</div>
+          <div style={{fontSize:12,color:"#a78bfa"}}>{fmtDate(d[fields[1].key])}</div>
+          {d.note&&<div style={{fontSize:11,color:"#64748b"}}>{d.note}</div>}
+        </div>
+      </div>
+      <div style={{display:"flex",gap:5}}>
+        <button onClick={start} style={{background:"#1e3a5f",border:"1px solid #1d4ed8",color:"#60a5fa",borderRadius:7,padding:"5px 10px",fontSize:11,cursor:"pointer"}}>✏️</button>
+        <button onClick={()=>{if(confirm("ลบรายการนี้?"))onDelete(idx);}} style={{background:"none",border:"none",color:"#ef4444",fontSize:17,cursor:"pointer",padding:"0 3px"}}>✕</button>
+      </div>
+    </div>
+  );
+}
+
+// ── Order Card ─────────────────────────────────
+function OrderCard({order,onEdit,onDelete,onDeliver,onEditDelivery,onDeleteDelivery,onPayment,onEditPayment,onDeletePayment}){
+  const[expanded,setExpanded]=useState(false);
+  const[panel,setPanel]=useState(null);
+  const pc=calcVAT(order.pricePerUnit,order.vatIncluded);
+  const delivered=totalDelivered(order.deliveries),remaining=order.orderQty-delivered;
+  const totalValue=pc.total*order.orderQty,deposit=parseFloat(order.depositAmount)||0,paid=totalPaid(order.payments);
+  const outstanding=totalValue-deposit-paid;
+  const daysLeft=daysFromToday(order.scheduledDate),urgent=daysLeft!==null&&daysLeft<=3&&remaining>0;
+  const sColor=remaining===0?"#22c55e":remaining<order.orderQty?"#f59e0b":"#ef4444";
+  const sLabel=remaining===0?"ส่งครบ":remaining<order.orderQty?"ส่งบางส่วน":"ยังไม่ส่ง";
+  const pColor=outstanding<=0?"#22c55e":paid>0?"#f59e0b":"#ef4444";
+  const pLabel=outstanding<=0?"ชำระครบ":paid>0?"ชำระบางส่วน":"ยังไม่ชำระ";
+  return(
+    <div style={{background:"#1a1a2e",border:urgent?"1px solid #f59e0b66":"1px solid #2a2a4a",
+      borderRadius:16,marginBottom:10,overflow:"hidden",
+      boxShadow:urgent?"0 4px 20px rgba(245,158,11,0.15)":"0 4px 20px rgba(0,0,0,0.4)"}}>
+      <div style={{padding:"12px 14px",cursor:"pointer",background:"linear-gradient(135deg,#1a1a3e 0%,#16213e 100%)",
+        display:"flex",justifyContent:"space-between",alignItems:"center"}} onClick={()=>setExpanded(!expanded)}>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontWeight:700,fontSize:15,color:"#e2e8f0",marginBottom:3,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{order.customerName}</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:5}}>
+            <span style={{background:"#7c3aed22",color:"#a78bfa",border:"1px solid #7c3aed44",borderRadius:6,padding:"1px 7px",fontSize:11,fontWeight:600}}>{order.productName}</span>
+            {order.scheduledDate&&<ScheduleBadge date={order.scheduledDate}/>}
+          </div>
+        </div>
+        <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:4,flexShrink:0,marginLeft:8}}>
+          <span style={{background:sColor+"22",color:sColor,border:`1px solid ${sColor}55`,borderRadius:20,padding:"2px 9px",fontSize:11,fontWeight:600}}>{sLabel}</span>
+          <span style={{background:pColor+"22",color:pColor,border:`1px solid ${pColor}55`,borderRadius:20,padding:"2px 9px",fontSize:11,fontWeight:600}}>💰 {pLabel}</span>
+        </div>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",padding:"8px 14px",borderTop:"1px solid #2a2a4a",gap:6}}>
+        {[{l:"สั่ง",v:order.orderQty,u:"ชิ้น"},{l:"ส่งแล้ว",v:delivered,u:"ชิ้น",c:"#22c55e"},{l:"ค้างส่ง",v:remaining,u:"ชิ้น",c:remaining>0?"#f59e0b":"#22c55e"}].map((x,i)=>(
+          <div key={i} style={{textAlign:"center"}}>
+            <div style={{fontSize:10,color:"#64748b"}}>{x.l}</div>
+            <div style={{fontSize:15,fontWeight:800,color:x.c||"#e2e8f0",lineHeight:1.2}}>{x.v}<span style={{fontSize:10,fontWeight:400,color:"#64748b"}}> {x.u}</span></div>
+          </div>
+        ))}
+      </div>
+      <div style={{margin:"0 12px 10px",borderRadius:12,overflow:"hidden",border:"1px solid #1e293b"}}>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",background:"#0f172a"}}>
+          {[{l:"มูลค่ารวม",v:totalValue,c:"#e2e8f0"},{l:"รับเงินแล้ว",v:deposit+paid,c:"#22c55e"},{l:"ค้างชำระ",v:outstanding,c:outstanding>0?"#fca5a5":"#86efac"}].map((x,i)=>(
+            <div key={i} style={{padding:"7px 10px",textAlign:"center",borderRight:i<2?"1px solid #1e293b":"none"}}>
+              <div style={{fontSize:10,color:"#64748b"}}>{x.l}</div>
+              <div style={{fontSize:13,fontWeight:700,color:x.c}}>฿{fmt(x.v)}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+      {expanded&&(
+        <div style={{padding:"0 12px 14px",borderTop:"1px solid #2a2a4a"}}>
+          <div style={{paddingTop:12}}>
+            <div style={{background:"#0f172a",borderRadius:10,padding:11,marginBottom:9}}>
+              <SH label="รายละเอียดราคา"/>
+              {[{l:"ราคา/หน่วย (ก่อน VAT)",v:`฿${fmt(pc.exVat)}`},{l:"VAT 7% / หน่วย",v:`฿${fmt(pc.vat)}`},{l:"รวม VAT / หน่วย",v:`฿${fmt(pc.total)}`,b:true},
+                null,{l:"ก่อน VAT รวม",v:`฿${fmt(pc.exVat*order.orderQty)}`},{l:"VAT รวม",v:`฿${fmt(pc.vat*order.orderQty)}`},
+                {l:"มูลค่ารวมทั้งหมด",v:`฿${fmt(totalValue)}`,b:true,hi:true}].map((r,i)=>
+                !r?<div key={i} style={{borderTop:"1px solid #1e293b",margin:"5px 0"}}/>:
+                <div key={i} style={{display:"flex",justifyContent:"space-between",marginBottom:4,padding:r.hi?"3px 8px":0,background:r.hi?"#1e3a5f33":"transparent",borderRadius:r.hi?6:0}}>
+                  <span style={{fontSize:12,color:"#94a3b8"}}>{r.l}</span>
+                  <span style={{fontSize:12,color:r.hi?"#60a5fa":"#e2e8f0",fontWeight:r.b?700:400}}>{r.v}</span>
+                </div>
+              )}
+            </div>
+            <div style={{background:"#0f172a",borderRadius:10,padding:11,marginBottom:9}}>
+              <SH label="สรุปการเงิน"/>
+              {[{l:"มูลค่ารวมทั้งหมด",v:`฿${fmt(totalValue)}`,c:"#e2e8f0"},
+                {l:`มัดจำ (${fmtDate(order.depositDate)})`,v:`- ฿${fmt(deposit)}`,c:"#a78bfa"},
+                {l:`รับชำระแล้ว (${order.payments?.length||0} ครั้ง)`,v:`- ฿${fmt(paid)}`,c:"#22c55e"},
+                {l:"ยอดค้างชำระ",v:`฿${fmt(outstanding)}`,c:outstanding>0?"#fca5a5":"#86efac",b:true,hi:true}].map((r,i)=>(
+                <div key={i} style={{display:"flex",justifyContent:"space-between",marginBottom:5,
+                  padding:r.hi?"4px 8px":0,background:r.hi?(outstanding>0?"#7f1d1d22":"#14532d22"):"transparent",
+                  borderRadius:r.hi?8:0,border:r.hi?(outstanding>0?"1px solid #ef444422":"1px solid #22c55e22"):"none"}}>
+                  <span style={{fontSize:12,color:"#94a3b8"}}>{r.l}</span>
+                  <span style={{fontSize:r.hi?15:12,color:r.c,fontWeight:r.b?800:500}}>{r.v}</span>
+                </div>
+              ))}
+            </div>
+            {order.deliveries&&order.deliveries.length>0&&(
+              <div style={{background:"#0f172a",borderRadius:10,padding:11,marginBottom:9}}>
+                <SH label={`ประวัติส่งสินค้า (${order.deliveries.length} ครั้ง · ${delivered} ชิ้น)`}/>
+                {order.deliveries.map((d,i)=>(
+                  <EditableRow key={i} d={d} idx={i} accent="#22c55e"
+                    fields={[{key:"qty",label:"จำนวน (ชิ้น)",type:"number",format:v=>`${v} ชิ้น`},{key:"date",label:"วันที่ส่ง",type:"date"}]}
+                    onSave={(idx,u)=>onEditDelivery(order.id,idx,u)} onDelete={idx=>onDeleteDelivery(order.id,idx)}/>
+                ))}
+              </div>
+            )}
+            {order.payments&&order.payments.length>0&&(
+              <div style={{background:"#0f172a",borderRadius:10,padding:11,marginBottom:9}}>
+                <SH label={`ประวัติรับชำระ (${order.payments.length} ครั้ง · ฿${fmt(paid)})`}/>
+                {order.payments.map((p,i)=>(
+                  <EditableRow key={i} d={p} idx={i} accent="#6366f1"
+                    fields={[{key:"amount",label:"จำนวนเงิน (฿)",type:"number",format:v=>`฿${fmt(v)}`},{key:"date",label:"วันที่รับเงิน",type:"date"}]}
+                    onSave={(idx,u)=>onEditPayment(order.id,idx,u)} onDelete={idx=>onDeletePayment(order.id,idx)}/>
+                ))}
+              </div>
+            )}
+            {order.notes&&<div style={{background:"#0f172a",borderRadius:10,padding:10,marginBottom:9,fontSize:13,color:"#94a3b8"}}>📝 {order.notes}</div>}
+            {panel==="deliver"&&<DeliverPanel order={order} onDeliver={onDeliver} onClose={()=>setPanel(null)}/>}
+            {panel==="payment"&&<PaymentPanel order={order} onPayment={onPayment} onClose={()=>setPanel(null)}/>}
+            {!panel&&(
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:7,marginBottom:8}}>
+                {remaining>0&&<button onClick={()=>setPanel("deliver")} style={{padding:"10px 0",background:"linear-gradient(135deg,#065f46,#047857)",color:"#fff",border:"none",borderRadius:10,fontSize:13,fontWeight:700,cursor:"pointer"}}>📦 ส่งสินค้า</button>}
+                {outstanding>0&&<button onClick={()=>setPanel("payment")} style={{padding:"10px 0",background:"linear-gradient(135deg,#4f46e5,#6366f1)",color:"#fff",border:"none",borderRadius:10,fontSize:13,fontWeight:700,cursor:"pointer",gridColumn:remaining>0?"auto":"1/-1"}}>💰 รับชำระเงิน</button>}
+              </div>
+            )}
+            <div style={{display:"flex",gap:7}}>
+              <button onClick={()=>onEdit(order)} style={{flex:1,padding:9,background:"#1e3a5f",color:"#60a5fa",border:"1px solid #1d4ed8",borderRadius:10,fontSize:13,fontWeight:600,cursor:"pointer"}}>✏️ แก้ไข</button>
+              <button onClick={()=>onDelete(order.id)} style={{flex:1,padding:9,background:"#450a0a22",color:"#fca5a5",border:"1px solid #7f1d1d",borderRadius:10,fontSize:13,fontWeight:600,cursor:"pointer"}}>🗑️ ลบ</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Form Modal ─────────────────────────────────
+function FormModal({visible,initial,products,onSave,onClose}){
+  const[form,setForm]=useState(emptyForm);
+  const[showDrop,setShowDrop]=useState(false);
+  useEffect(()=>{if(visible){setForm(initial?{...emptyForm,...initial,deliveries:initial.deliveries||[],payments:initial.payments||[]}:emptyForm);setShowDrop(false);}},
+    [visible,initial]);
+  const set=(k,v)=>setForm(f=>({...f,[k]:v}));
+  if(!visible)return null;
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:100,overflowY:"auto",padding:"16px 0 40px"}}>
+      <div style={{maxWidth:480,margin:"0 auto",padding:"0 14px"}}>
+        <div style={{background:"#1a1a2e",borderRadius:20,overflow:"hidden",border:"1px solid #2a2a4a"}}>
+          <div style={{background:"linear-gradient(135deg,#1e3a5f,#1a1a3e)",padding:"16px 18px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <span style={{fontWeight:800,fontSize:17,color:"#e2e8f0"}}>{initial?.id?"✏️ แก้ไขออเดอร์":"➕ เพิ่มออเดอร์ใหม่"}</span>
+            <button onClick={onClose} style={{background:"none",border:"none",color:"#64748b",fontSize:22,cursor:"pointer"}}>✕</button>
+          </div>
+          <div style={{padding:16}}>
+            <FL label="ชื่อลูกค้า *"/><div style={{marginBottom:12}}><IB placeholder="เช่น คุณสมชาย / บริษัท ABC" value={form.customerName} onChange={v=>set("customerName",v)}/></div>
+            <FL label="ชื่อสินค้า / รุ่น *"/>
+            <div style={{position:"relative",marginBottom:12}}>
+              <div style={{display:"flex",gap:7}}>
+                <input type="text" placeholder="พิมพ์หรือเลือก" value={form.productName} onChange={e=>set("productName",e.target.value)}
+                  style={{flex:1,padding:"9px 13px",background:"#0f172a",border:"1px solid #334155",borderRadius:10,color:"#e2e8f0",fontSize:15}}/>
+                <button onClick={()=>setShowDrop(!showDrop)} style={{padding:"9px 12px",background:"#7c3aed",color:"#fff",border:"none",borderRadius:10,fontSize:16,cursor:"pointer"}}>▾</button>
+              </div>
+              {showDrop&&products.length>0&&(
+                <div style={{position:"absolute",top:"100%",left:0,right:0,background:"#1e293b",border:"1px solid #334155",borderRadius:10,zIndex:200,marginTop:3,boxShadow:"0 8px 24px rgba(0,0,0,0.5)",overflow:"hidden"}}>
+                  {products.map(p=>(
+                    <div key={p} onClick={()=>{set("productName",p);setShowDrop(false);}}
+                      style={{padding:"11px 14px",cursor:"pointer",fontSize:14,color:"#e2e8f0",borderBottom:"1px solid #2a2a4a",background:form.productName===p?"#7c3aed22":"transparent"}}>📦 {p}</div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12}}>
+              <div><FL label="จำนวนสั่ง (ชิ้น) *"/><IB type="number" placeholder="0" value={form.orderQty} onChange={v=>set("orderQty",v)}/></div>
+              <div><FL label="ราคาต่อหน่วย (฿) *"/><IB type="number" placeholder="0.00" value={form.pricePerUnit} onChange={v=>set("pricePerUnit",v)}/></div>
+            </div>
+            <div onClick={()=>set("vatIncluded",!form.vatIncluded)}
+              style={{display:"flex",justifyContent:"space-between",alignItems:"center",background:"#0f172a",borderRadius:10,padding:"11px 13px",marginBottom:12,cursor:"pointer"}}>
+              <span style={{fontSize:13,color:"#94a3b8"}}>ราคาที่กรอกรวม VAT แล้ว</span>
+              <div style={{width:44,height:24,borderRadius:12,background:form.vatIncluded?"#3b82f6":"#374151",position:"relative",transition:"background 0.2s"}}>
+                <div style={{position:"absolute",top:3,left:form.vatIncluded?22:3,width:18,height:18,borderRadius:"50%",background:"#fff",transition:"left 0.2s"}}/>
+              </div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12}}>
+              <div><FL label="เงินมัดจำ (฿)"/><IB type="number" placeholder="0.00" value={form.depositAmount} onChange={v=>set("depositAmount",v)}/></div>
+              <div><FL label="วันที่รับมัดจำ"/><IB type="date" value={form.depositDate} onChange={v=>set("depositDate",v)}/></div>
+            </div>
+            <div style={{marginBottom:12}}><FL label="📅 วันนัดรับสินค้าทั้งหมด"/><IB type="date" value={form.scheduledDate} onChange={v=>set("scheduledDate",v)}/></div>
+            <div style={{marginBottom:16}}><FL label="หมายเหตุ"/><IB placeholder="เพิ่มเติม..." value={form.notes} onChange={v=>set("notes",v)}/></div>
+            <button onClick={()=>{
+              if(!form.customerName||!form.productName||!form.orderQty||!form.pricePerUnit){alert("กรุณากรอก: ชื่อลูกค้า, สินค้า, จำนวน, ราคา");return;}
+              onSave({...form,id:initial?.id||Date.now().toString(),orderQty:parseInt(form.orderQty)||0,
+                pricePerUnit:parseFloat(form.pricePerUnit)||0,depositAmount:parseFloat(form.depositAmount)||0,
+                deliveries:form.deliveries||[],payments:form.payments||[]});
+            }} style={{width:"100%",padding:13,background:"linear-gradient(135deg,#1d4ed8,#2563eb)",color:"#fff",border:"none",borderRadius:12,
+              fontSize:15,fontWeight:800,cursor:"pointer",boxShadow:"0 4px 15px rgba(37,99,235,0.4)"}}>💾 บันทึก</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Setup Modal (first-time JSONBin config) ────
+function SetupModal({visible,onDone}){
+  const[binId,setBinId]=useState("");
+  const[apiKey,setApiKey]=useState("");
+  const[step,setStep]=useState(1);
+  if(!visible)return null;
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.95)",zIndex:300,overflowY:"auto",padding:"20px 14px 40px"}}>
+      <div style={{maxWidth:480,margin:"0 auto",background:"#1a1a2e",borderRadius:20,border:"1px solid #2a2a4a",padding:20}}>
+        <div style={{fontSize:22,fontWeight:800,color:"#e2e8f0",marginBottom:4}}>🔧 ตั้งค่าครั้งแรก</div>
+        <div style={{fontSize:13,color:"#64748b",marginBottom:20}}>ทำครั้งเดียว ใช้ได้ทุกเครื่อง</div>
+        {step===1&&(
+          <div>
+            <div style={{background:"#0f172a",borderRadius:12,padding:16,marginBottom:16}}>
+              <div style={{fontSize:15,fontWeight:700,color:"#60a5fa",marginBottom:8}}>ขั้นตอนที่ 1 — สร้าง JSONBin (ฟรี)</div>
+              <div style={{fontSize:13,color:"#94a3b8",lineHeight:1.7}}>
+                1. เปิด <span style={{color:"#60a5fa",fontWeight:700}}>jsonbin.io</span> ในเบราว์เซอร์<br/>
+                2. กด <span style={{background:"#1e3a5f",padding:"1px 6px",borderRadius:4,color:"#60a5fa"}}>Sign Up Free</span> → ใช้ Email ใดก็ได้<br/>
+                3. หลัง login ไปที่เมนู <span style={{color:"#f59e0b"}}>API Keys</span><br/>
+                4. Copy <span style={{color:"#a78bfa"}}>Master Key</span> มาวางด้านล่าง<br/>
+                5. กลับหน้าแรก กด <span style={{background:"#059669",padding:"1px 6px",borderRadius:4,color:"#fff"}}>+ Create Bin</span><br/>
+                6. ใส่ชื่อ "marshal-orders" แล้ว Create<br/>
+                7. Copy <span style={{color:"#a78bfa"}}>BIN ID</span> จาก URL มาวาง
+              </div>
+            </div>
+            <div style={{marginBottom:12}}>
+              <FL label="Master Key (เริ่มด้วย $2b$...)"/>
+              <IB placeholder="$2b$10$..." value={apiKey} onChange={setApiKey} accent="#6366f1"/>
+            </div>
+            <div style={{marginBottom:16}}>
+              <FL label="BIN ID (ตัวเลข/ตัวอักษร ~24 ตัว)"/>
+              <IB placeholder="64a3f..." value={binId} onChange={setBinId} accent="#6366f1"/>
+            </div>
+            <button onClick={()=>{
+              if(!binId.trim()||!apiKey.trim()){alert("กรุณากรอกทั้ง API Key และ BIN ID");return;}
+              localStorage.setItem("JSONBIN_BIN_ID",binId.trim());
+              localStorage.setItem("JSONBIN_API_KEY",apiKey.trim());
+              onDone(binId.trim(),apiKey.trim());
+            }} style={{width:"100%",padding:13,background:"linear-gradient(135deg,#4f46e5,#6366f1)",
+              color:"#fff",border:"none",borderRadius:12,fontSize:15,fontWeight:800,cursor:"pointer"}}>
+              ✓ บันทึกและเริ่มใช้งาน
+            </button>
+            <div style={{textAlign:"center",marginTop:12}}>
+              <button onClick={()=>onDone("","")/*ใช้ offline*/}
+                style={{background:"none",border:"none",color:"#475569",fontSize:12,cursor:"pointer",textDecoration:"underline"}}>
+                ข้ามก่อน (ใช้แบบ offline ก็ได้)
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ───────────────────────────────────
+function App(){
+  const[orders,setOrders]=useState([]);
+  const[products,setProducts]=useState(DEFAULT_PRODUCTS);
+  const[showForm,setShowForm]=useState(false);
+  const[showManage,setShowManage]=useState(false);
+  const[showSetup,setShowSetup]=useState(false);
+  const[editOrder,setEditOrder]=useState(null);
+  const[search,setSearch]=useState("");
+  const[filterStatus,setFilterStatus]=useState("all");
+  const[filterPay,setFilterPay]=useState("all");
+  const[filterProduct,setFilterProduct]=useState("all");
+  const[syncStatus,setSyncStatus]=useState("idle");
+  const syncTimer=useRef(null);
+
+  // resolve actual keys (from localStorage or hardcoded)
+  const getBinId=()=>localStorage.getItem("JSONBIN_BIN_ID")||JSONBIN_BIN_ID;
+  const getApiKey=()=>localStorage.getItem("JSONBIN_API_KEY")||JSONBIN_API_KEY;
+  const hasCloud=()=>getBinId()!=="YOUR_BIN_ID"&&getBinId()!=="";
+
+  useEffect(()=>{
+    const storedBin=localStorage.getItem("JSONBIN_BIN_ID");
+    if(!storedBin&&JSONBIN_BIN_ID==="YOUR_BIN_ID"){setShowSetup(true);return;}
+    loadData();
+  },[]);
+
+  async function loadData(){
+    // Try cloud first
+    if(hasCloud()){
+      setSyncStatus("saving");
+      try{
+        const r=await fetch(`https://api.jsonbin.io/v3/b/${getBinId()}/latest`,
+          {headers:{"X-Master-Key":getApiKey()}});
+        if(r.ok){
+          const d=await r.json();
+          const rec=d.record||{};
+          setOrders(rec.orders||[]);
+          setProducts(rec.products||DEFAULT_PRODUCTS);
+          setSyncStatus("saved");
+          setTimeout(()=>setSyncStatus("idle"),2000);
+          return;
+        }
+      }catch{}
+      setSyncStatus("error");
+      setTimeout(()=>setSyncStatus("idle"),3000);
+    }
+    // Fallback to localStorage
+    try{
+      const o=localStorage.getItem("orders_local");if(o)setOrders(JSON.parse(o));
+      const p=localStorage.getItem("products_local");if(p)setProducts(JSON.parse(p));
+    }catch{}
+  }
+
+  const persist=useCallback((newOrders,newProducts)=>{
+    // always save locally too
+    try{localStorage.setItem("orders_local",JSON.stringify(newOrders));localStorage.setItem("products_local",JSON.stringify(newProducts));}catch{}
+    if(!hasCloud())return;
+    setSyncStatus("saving");
+    clearTimeout(syncTimer.current);
+    syncTimer.current=setTimeout(async()=>{
+      try{
+        const r=await fetch(`https://api.jsonbin.io/v3/b/${getBinId()}`,{
+          method:"PUT",headers:{"Content-Type":"application/json","X-Master-Key":getApiKey()},
+          body:JSON.stringify({orders:newOrders,products:newProducts})
+        });
+        setSyncStatus(r.ok?"saved":"error");
+      }catch{setSyncStatus("error");}
+      setTimeout(()=>setSyncStatus("idle"),2500);
+    },800);
+  },[]);
+
+  const saveOrders=d=>{setOrders(d);persist(d,products);};
+  const saveProducts=d=>{setProducts(d);persist(orders,d);};
+
+  const handleSave=order=>{
+    const u=editOrder?orders.map(o=>o.id===order.id?order:o):[order,...orders];
+    if(!products.includes(order.productName))saveProducts([...products,order.productName]);
+    setOrders(u);persist(u,products.includes(order.productName)?products:[...products,order.productName]);
+    setShowForm(false);setEditOrder(null);
+  };
+  const handleDeliver=(id,qty,date)=>saveOrders(orders.map(o=>o.id===id?{...o,deliveries:[...(o.deliveries||[]),{qty,date}]}:o));
+  const handleEditDelivery=(oid,idx,u)=>saveOrders(orders.map(o=>o.id===oid?{...o,deliveries:o.deliveries.map((d,i)=>i===idx?u:d)}:o));
+  const handleDeleteDelivery=(oid,idx)=>saveOrders(orders.map(o=>o.id===oid?{...o,deliveries:o.deliveries.filter((_,i)=>i!==idx)}:o));
+  const handlePayment=(id,entry)=>saveOrders(orders.map(o=>o.id===id?{...o,payments:[...(o.payments||[]),entry]}:o));
+  const handleEditPayment=(oid,idx,u)=>saveOrders(orders.map(o=>o.id===oid?{...o,payments:o.payments.map((p,i)=>i===idx?u:p)}:o));
+  const handleDeletePayment=(oid,idx)=>saveOrders(orders.map(o=>o.id===oid?{...o,payments:o.payments.filter((_,i)=>i!==idx)}:o));
+
+  const filtered=orders.filter(o=>{
+    const q=search.toLowerCase();
+    const ms=!q||o.customerName.toLowerCase().includes(q)||o.productName.toLowerCase().includes(q);
+    const mp=filterProduct==="all"||o.productName===filterProduct;
+    const del=totalDelivered(o.deliveries);
+    const mst=filterStatus==="all"?true:filterStatus==="pending"?del<o.orderQty:del>=o.orderQty;
+    const pc=calcVAT(o.pricePerUnit,o.vatIncluded);
+    const ost=pc.total*o.orderQty-(parseFloat(o.depositAmount)||0)-totalPaid(o.payments);
+    const mpay=filterPay==="all"?true:filterPay==="unpaid"?ost>0:ost<=0;
+    return ms&&mp&&mst&&mpay;
+  }).sort((a,b)=>{
+    const da=daysFromToday(a.scheduledDate),db=daysFromToday(b.scheduledDate);
+    if(da===null&&db===null)return 0;if(da===null)return 1;if(db===null)return-1;return da-db;
+  });
+
+  const totalOst=filtered.reduce((s,o)=>{const pc=calcVAT(o.pricePerUnit,o.vatIncluded);return s+Math.max(0,pc.total*o.orderQty-(parseFloat(o.depositAmount)||0)-totalPaid(o.payments));},0);
+  const pDel=orders.filter(o=>totalDelivered(o.deliveries)<o.orderQty).length;
+  const pPay=orders.filter(o=>{const pc=calcVAT(o.pricePerUnit,o.vatIncluded);return pc.total*o.orderQty-(parseFloat(o.depositAmount)||0)-totalPaid(o.payments)>0;}).length;
+  const urg=orders.filter(o=>{const d=daysFromToday(o.scheduledDate);return d!==null&&d<=3&&totalDelivered(o.deliveries)<o.orderQty;}).length;
+
+  return(
+    <div style={{minHeight:"100vh",background:"linear-gradient(160deg,#0a0a1a 0%,#0f0f2e 50%,#0a0f1e 100%)"}}>
+      <SetupModal visible={showSetup} onDone={(bid,akey)=>{setShowSetup(false);if(bid)loadData();}}/>
+
+      {/* Header */}
+      <div style={{background:"linear-gradient(135deg,#0f1629,#1a1a3e)",padding:"14px 14px 10px",
+        borderBottom:"1px solid #1e293b",position:"sticky",top:0,zIndex:50}}>
+        <div style={{maxWidth:480,margin:"0 auto"}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
+            <div>
+              <div style={{fontSize:19,fontWeight:800,color:"#e2e8f0"}}>📦 ติดตามออเดอร์</div>
+              <div style={{display:"flex",alignItems:"center",gap:8}}>
+                <span style={{fontSize:11,color:"#475569"}}>Marshal Aeropart</span>
+                <SyncBadge status={syncStatus}/>
+                {!hasCloud()&&<button onClick={()=>setShowSetup(true)}
+                  style={{background:"#1e293b",border:"1px solid #334155",color:"#64748b",borderRadius:20,
+                    padding:"1px 8px",fontSize:10,cursor:"pointer"}}>☁️ ตั้งค่า sync</button>}
+              </div>
+            </div>
+            <div style={{textAlign:"right"}}>
+              <div style={{fontSize:10,color:"#64748b"}}>ยอดค้างรวม ({filtered.length})</div>
+              <div style={{fontSize:18,fontWeight:800,color:"#fca5a5"}}>฿{fmt(totalOst)}</div>
+              <div style={{display:"flex",gap:6,justifyContent:"flex-end",marginTop:2,flexWrap:"wrap"}}>
+                {pDel>0&&<span style={{fontSize:10,color:"#f59e0b"}}>📦 ค้างส่ง {pDel}</span>}
+                {pPay>0&&<span style={{fontSize:10,color:"#818cf8"}}>💰 ค้างรับ {pPay}</span>}
+                {urg>0&&<span style={{fontSize:10,color:"#ef4444",fontWeight:700}}>🔴 เร่งด่วน {urg}</span>}
+              </div>
+            </div>
+          </div>
+          <input type="text" placeholder="🔍 ค้นหาลูกค้า..." value={search} onChange={e=>setSearch(e.target.value)}
+            style={{width:"100%",padding:"8px 13px",background:"#0f172a",border:"1px solid #334155",
+              borderRadius:10,color:"#e2e8f0",fontSize:14,boxSizing:"border-box",marginBottom:9}}/>
+          <ProductPills products={products} selected={filterProduct} onSelect={setFilterProduct} onManage={()=>setShowManage(true)}/>
+          <div style={{display:"flex",gap:5,marginTop:8}}>
+            {[{k:"all",l:"ทั้งหมด"},{k:"pending",l:"📦 ค้างส่ง"},{k:"done",l:"📦 ส่งครบ"}].map(t=>(
+              <button key={t.k} onClick={()=>setFilterStatus(t.k)} style={{flex:1,padding:"6px 0",
+                background:filterStatus===t.k?"#1d4ed8":"#1e293b",color:filterStatus===t.k?"#fff":"#64748b",
+                border:"none",borderRadius:8,fontSize:11,fontWeight:filterStatus===t.k?700:400,cursor:"pointer"}}>{t.l}</button>
+            ))}
+          </div>
+          <div style={{display:"flex",gap:5,marginTop:5}}>
+            {[{k:"all",l:"ทุกสถานะเงิน"},{k:"unpaid",l:"💰 ค้างชำระ"},{k:"paid",l:"💰 ชำระครบ"}].map(t=>(
+              <button key={t.k} onClick={()=>setFilterPay(t.k)} style={{flex:1,padding:"6px 0",
+                background:filterPay===t.k?"#4f46e5":"#1e293b",color:filterPay===t.k?"#fff":"#64748b",
+                border:"none",borderRadius:8,fontSize:11,fontWeight:filterPay===t.k?700:400,cursor:"pointer"}}>{t.l}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div style={{maxWidth:480,margin:"0 auto",padding:"14px 14px 100px"}}>
+        {filtered.length===0?(
+          <div style={{textAlign:"center",padding:"60px 20px",color:"#374151"}}>
+            <div style={{fontSize:44,marginBottom:10}}>📋</div>
+            <div style={{fontSize:15}}>{orders.length===0?"ยังไม่มีออเดอร์\nกด + เพื่อเพิ่มรายการแรก":"ไม่พบรายการที่ตรงกัน"}</div>
+          </div>
+        ):filtered.map(order=>(
+          <OrderCard key={order.id} order={order}
+            onEdit={o=>{setEditOrder(o);setShowForm(true);}}
+            onDelete={id=>{if(confirm("ลบออเดอร์นี้?"))saveOrders(orders.filter(o=>o.id!==id));}}
+            onDeliver={handleDeliver} onEditDelivery={handleEditDelivery} onDeleteDelivery={handleDeleteDelivery}
+            onPayment={handlePayment} onEditPayment={handleEditPayment} onDeletePayment={handleDeletePayment}/>
+        ))}
+      </div>
+
+      <button onClick={()=>{setEditOrder(null);setShowForm(true);}} style={{
+        position:"fixed",bottom:28,right:18,width:56,height:56,borderRadius:"50%",
+        background:"linear-gradient(135deg,#1d4ed8,#3b82f6)",color:"#fff",border:"none",fontSize:28,
+        cursor:"pointer",boxShadow:"0 6px 25px rgba(59,130,246,0.5)",
+        display:"flex",alignItems:"center",justifyContent:"center",zIndex:60}}>+</button>
+
+      <FormModal visible={showForm} initial={editOrder} products={products} onSave={handleSave} onClose={()=>{setShowForm(false);setEditOrder(null);}}/>
+      <ManageProductsModal visible={showManage} products={products} onSave={saveProducts} onClose={()=>setShowManage(false)}/>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
